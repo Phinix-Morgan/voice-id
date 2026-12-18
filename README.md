@@ -86,7 +86,7 @@ Create a local `.env` at the repository root for the features you intend to use.
 | `NOTES_MODEL` | Notes model; default `gemini-3.5-flash` |
 | `GROQ_API_KEY` | Optional fallback for notes and assistant |
 | `GROQ_NOTES_MODEL` | Override the Groq notes model |
-| `OLLAMA_URL` | Local Ollama endpoint; default `http://localhost:11434` |
+| `OLLAMA_BASE_URL` | Local Ollama endpoint; default `http://localhost:11434` |
 | `OLLAMA_MODEL` | Local assistant model; default `qwen3:4b-instruct` |
 | `ASSISTANT_GENERAL_KNOWLEDGE` | Set to `0` for transcript-focused answers rather than general explanations |
 | `ASSISTANT_STT_MODEL` | Speech-question Whisper model; default `small` |

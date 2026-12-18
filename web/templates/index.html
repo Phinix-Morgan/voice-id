@@ -414,6 +414,182 @@
     </section>
 </main>
 
+<!-- Deep dive canvas -->
+<div class="dive-overlay" id="dive-overlay" hidden>
+    <div class="dive-toolbar">
+        <span class="dive-title" id="dive-title">Deep Dive</span>
+
+        <div class="dive-toolbar-center">
+            <div class="dive-playback">
+                <button
+                    type="button"
+                    class="dive-play"
+                    id="dive-play-toggle"
+                    aria-label="Play recording"
+                    disabled
+                >
+                    <svg class="dive-play-icon" width="12" height="12" viewBox="0 0 24 24"
+                         fill="currentColor" aria-hidden="true">
+                        <path d="M8 5v14l11-7z"/>
+                    </svg>
+                    <svg class="dive-pause-icon" width="12" height="12" viewBox="0 0 24 24"
+                         fill="currentColor" aria-hidden="true">
+                        <path d="M6 5h4v14H6zM14 5h4v14h-4z"/>
+                    </svg>
+                </button>
+
+                <span class="dive-time" id="dive-time">00:00 / 00:00</span>
+
+                <input
+                    type="range"
+                    class="dive-seek"
+                    id="dive-seek"
+                    min="0"
+                    max="0"
+                    step="0.1"
+                    value="0"
+                    aria-label="Seek recording"
+                    disabled
+                >
+            </div>
+
+            <button
+                type="button"
+                class="dive-tool dive-ai-mic"
+                id="dive-ai-mic"
+                aria-label="Ask by voice"
+                disabled
+            >
+                <span class="dive-mic-dot" aria-hidden="true"></span>
+                <span>Ask</span>
+            </button>
+
+            <button
+                type="button"
+                class="dive-tool dive-ai-toggle"
+                id="dive-ai-toggle"
+                aria-expanded="false"
+                aria-controls="assistant-panel"
+            >
+                <span class="dive-ai-spark" aria-hidden="true">✦</span>
+                <span>AI</span>
+            </button>
+        </div>
+
+        <div class="dive-toolbar-actions">
+            <button type="button" class="dive-tool" id="dive-zoom-out" aria-label="Zoom out">−</button>
+            <button type="button" class="dive-tool" id="dive-zoom-in" aria-label="Zoom in">+</button>
+            <button type="button" class="dive-tool" id="dive-pen-toggle">Pen</button>
+            <button type="button" class="dive-tool" id="dive-clear-ink">Clear ink</button>
+            <button type="button" class="dive-tool" id="dive-reset-layout">Reset layout</button>
+            <button type="button" class="dive-tool dive-tool-close" id="dive-close">Close</button>
+        </div>
+    </div>
+
+    <div class="dive-viewport" id="dive-viewport">
+        <div class="dive-world" id="dive-world">
+            <canvas class="dive-ink" id="dive-ink"></canvas>
+            <div class="dive-cards" id="dive-cards"></div>
+        </div>
+
+        <div class="dive-state" id="dive-loading" hidden>
+            <span class="notes-spinner" aria-hidden="true"></span>
+            <p>Generating deep dive — sections, diagrams and references.</p>
+        </div>
+
+        <div class="dive-state dive-error-state" id="dive-error" hidden>
+            <p id="dive-error-message"></p>
+            <button type="button" class="notes-retry-button" id="dive-retry-button">Try again</button>
+        </div>
+    </div>
+
+    <!-- Recording assistant -->
+    <aside
+        class="assistant-panel"
+        id="assistant-panel"
+        aria-label="Recording assistant"
+        hidden
+    >
+        <div class="assistant-header">
+            <div class="assistant-heading">
+                <p class="panel-label">RECORDING ASSISTANT</p>
+                <p class="assistant-title" id="assistant-title">
+                    Ask about this recording
+                </p>
+            </div>
+
+            <button
+                type="button"
+                class="assistant-close"
+                id="assistant-close"
+                aria-label="Close assistant"
+            >
+                ×
+            </button>
+        </div>
+
+        <div class="assistant-log" id="assistant-log" role="log" aria-live="polite">
+            <div class="assistant-empty" id="assistant-empty">
+                <span class="assistant-empty-mark" aria-hidden="true">✦</span>
+                <p>
+                    Ask anything about this recording. I'll answer from the
+                    transcript and speak it back.
+                </p>
+            </div>
+        </div>
+
+        <div class="assistant-status" id="assistant-status" hidden>
+            <span class="assistant-status-dot" aria-hidden="true"></span>
+            <span id="assistant-status-text">Listening…</span>
+        </div>
+
+        <form class="assistant-input-row" id="assistant-form">
+            <button
+                type="button"
+                class="assistant-mic"
+                id="assistant-mic"
+                aria-label="Record question"
+            >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                     stroke="currentColor" stroke-width="2"
+                     stroke-linecap="round" stroke-linejoin="round"
+                     aria-hidden="true">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                    <line x1="12" y1="19" x2="12" y2="22"/>
+                </svg>
+            </button>
+
+            <input
+                type="text"
+                class="assistant-input"
+                id="assistant-input"
+                placeholder="Type or speak a question…"
+                autocomplete="off"
+                aria-label="Question"
+            >
+
+            <button
+                type="submit"
+                class="assistant-send"
+                id="assistant-send"
+                aria-label="Send question"
+            >
+                →
+            </button>
+        </form>
+
+        <button
+            type="button"
+            class="assistant-stop"
+            id="assistant-stop"
+            hidden
+        >
+            Stop answer
+        </button>
+    </aside>
+</div>
+
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>

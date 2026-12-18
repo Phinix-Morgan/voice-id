@@ -49,9 +49,10 @@ def segment_audio(
 
     print(f"\nAnalyzing: {audio_path}")
 
-    boundaries = vad.get_speech_segments(
-        str(audio_path)
-    )
+    with torch.backends.cudnn.flags(enabled=False):
+        boundaries = vad.get_speech_segments(
+            str(audio_path)
+        )
 
     segments = []
 

@@ -1025,6 +1025,173 @@ This README documents the current V1 implementation only.
 
 ---
 
+# Recording Assistant (voice-to-voice)
+
+The Deep Dive toolbar includes an **AI** button, a **mic** button, and compact
+playback controls for the source recording.
+
+Ask a question by voice or text. The assistant:
+
+1. Retrieves only the most relevant transcript segments for the question
+   (BM25-style scoring, topic-window boosting, neighbor context, word budget).
+2. Answers with a local Ollama model, falling back to Gemini and then Groq.
+   If the excerpts do not contain the answer, it uses the deep dive, the
+   truncated full transcript, or general knowledge, and the UI shows a
+   separate notice.
+3. Streams the answer as it is generated and speaks it in natural DA-style
+   sentence/clause chunks through Kokoro on CPU, with Chatterbox optional.
+4. Schedules the audio chunks back-to-back with Web Audio so there are no gaps
+   between sentences, and falls back to the browser's `speechSynthesis` if the
+   local TTS service is unavailable.
+5. Shows timestamp citations that seek the original recording.
+
+Voice mode is continuous: the mic stays open, voice activity detection decides
+when you have finished a question, and speaking over the assistant interrupts
+its reply. Retrieval stays topic-specific, but the assistant also receives the
+selected topic's deep dive, the lecture outline, and as much of the full
+transcript as fits the context budget.
+
+### Voice chunking and gapless playback
+
+The default is `ASSISTANT_SPEECH_MODE=sentences`, matching DA: the first clause
+is emitted after roughly 20 characters, later clauses after roughly 60, with a
+hard cap near 280 characters. This keeps natural prosody while still starting
+quickly.
+
+Tune it with environment variables:
+
+- `ASSISTANT_SPEECH_MODE=sentences` (default) or `words`.
+- `ASSISTANT_SPEECH_FIRST_CHARS=20`
+- `ASSISTANT_SPEECH_CLAUSE_CHARS=60`
+- `ASSISTANT_SPEECH_HARD_CHARS=280`
+
+The older word-by-word mode is still available with
+`ASSISTANT_SPEECH_MODE=words`:
+
+- `ASSISTANT_SPEECH_FIRST_WORDS=4`
+- `ASSISTANT_SPEECH_MIN_WORDS=3`
+- `ASSISTANT_SPEECH_TARGET_WORDS=6`
+- `ASSISTANT_SPEECH_MAX_WORDS=8`
+- `ASSISTANT_SPEECH_MAX_CHARS=140`
+
+Kokoro runs at roughly RTF 0.3 on this CPU, so it stays ahead of playback. The
+browser decodes each WAV and schedules it at the end of the previous one; an
+underrun is logged to the browser console as `Assistant audio underrun`.
+
+### Context and general knowledge
+
+The assistant receives, in priority order:
+
+1. The current topic metadata.
+2. The cached deep dive for that topic (overview, sections, connections,
+   references, and further questions; Mermaid code is omitted).
+3. The lecture outline generated from notes.
+4. Retrieved transcript excerpts.
+5. As much of the full transcript as fits `ASSISTANT_CONTEXT_WORDS`.
+
+The full transcript is truncated at a word boundary rather than dropped, so a
+long lecture still contributes context. `ASSISTANT_FULL_TRANSCRIPT_WORDS` caps
+that section, and `ASSISTANT_CONTEXT_WORDS` caps the combined prompt.
+
+When transcript retrieval does not cover the question, the assistant answers
+from the deep dive, the full transcript, or general knowledge as needed. The
+stream emits a separate `notice` event and the UI shows:
+
+> Answer includes general knowledge beyond the recording transcript.
+
+The notice is never appended to the spoken answer, so TTS does not read it
+aloud. Completely off-topic questions are answered normally as general LLM
+questions with the same notice. To restore strict transcript-only behavior, set
+`ASSISTANT_GENERAL_KNOWLEDGE=0`.
+
+## Microphone access (secure context)
+
+Browsers only allow microphone capture on a secure origin. If the app is opened
+at `http://<LAN-IP>:5000`, the mic buttons show an error because that origin is
+not secure.
+
+Use one of these:
+
+- Open `http://localhost:5000` on the machine running the server.
+- Serve the app over HTTPS.
+- For local-network testing only, enable
+  `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add
+  `http://<LAN-IP>:5000`, and relaunch the browser.
+
+## Start the local voice stack
+
+Ollama (LLM):
+
+```bash
+ollama serve
+ollama pull qwen3:4b-instruct
+```
+
+Kokoro TTS (recommended, fast on CPU; run with the DA project's venv):
+
+```bash
+cd /home/phinix/assistant/DA
+uv pip install --python .venv/bin/python "kokoro>=0.9.4" soundfile
+KOKORO_THREADS=8 .venv/bin/python -m assistant.kokoro_server --port 5056 --warmup
+```
+
+Kokoro's Python dependencies include `espeakng-loader`, so a separate system
+`espeak-ng` install is not required. The default voice is `af_heart` at 24 kHz;
+override it with `KOKORO_VOICE`, `KOKORO_SPEED`, or `KOKORO_THREADS`. The server
+binds the port before loading the model, so a busy port fails immediately
+instead of after a long load.
+
+Chatterbox remains optional as a higher-quality voice on port 5055:
+
+```bash
+DA_TTS_DEVICE=cpu .venv/bin/python -m assistant.tts_server --port 5055 --warmup
+```
+
+If you use Chatterbox instead of Kokoro, set
+`LOCAL_TTS_URL=http://127.0.0.1:5055`. Kokoro is the default at 5056. Running
+both uses roughly 1.5 GB (Kokoro) plus 1.7 GB (Chatterbox) of RAM.
+
+Then start the web app as usual:
+
+```bash
+cd /home/phinix/Forge_UV/voice-id
+uv run python web/app.py
+```
+
+## Optional environment overrides
+
+Add these to `.env` if your setup differs from the defaults:
+
+```text
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=qwen3:4b-instruct
+LOCAL_TTS_URL=http://127.0.0.1:5056
+ASSISTANT_STT_MODEL=small
+ASSISTANT_MAX_SEGMENTS=8
+ASSISTANT_MAX_WORDS=1200
+ASSISTANT_MAX_ANSWER_TOKENS=320
+ASSISTANT_NUM_CTX=8192
+ASSISTANT_CONTEXT_WORDS=4500
+ASSISTANT_DEEP_DIVE_WORDS=900
+ASSISTANT_FULL_TRANSCRIPT_WORDS=2500
+ASSISTANT_GENERAL_KNOWLEDGE=1
+ASSISTANT_SPEECH_MODE=sentences
+ASSISTANT_SPEECH_FIRST_CHARS=20
+ASSISTANT_SPEECH_CLAUSE_CHARS=60
+ASSISTANT_SPEECH_HARD_CHARS=280
+# Word mode only:
+ASSISTANT_SPEECH_FIRST_WORDS=4
+ASSISTANT_SPEECH_MIN_WORDS=3
+ASSISTANT_SPEECH_TARGET_WORDS=6
+ASSISTANT_SPEECH_MAX_WORDS=8
+ASSISTANT_SPEECH_MAX_CHARS=140
+```
+
+If Ollama or the TTS service is unavailable, the assistant degrades gracefully
+to Gemini/Groq and the browser's speech synthesis.
+
+---
+
 ## License
 
 Copyright © 2026 Phinix-Morgan.

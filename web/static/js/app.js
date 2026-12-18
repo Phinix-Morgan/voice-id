@@ -1108,6 +1108,8 @@ resetButton.addEventListener("click", () => {
     analysisId = null;
     notesData = null;
     notesRequestToken += 1;
+    diveCache.clear();
+    closeDive();
     activeSpeaker = null;
     activeSegment = null;
     lastAutoScrolledSegment = null;
@@ -1189,6 +1191,7 @@ let analysisId = null;
 let notesData = null;
 let notesRequestToken = 0;
 let mermaidReady = false;
+let notesDiagramCounter = 0;
 
 
 generateNotesButton?.addEventListener("click", requestNotes);
@@ -1213,6 +1216,8 @@ function showNotesState(state) {
 function resetNotesState() {
     notesRequestToken += 1;
     notesData = null;
+    diveCache.clear();
+    closeDive();
 
     if (notesContent) notesContent.innerHTML = "";
 
@@ -1475,6 +1480,37 @@ function buildNotesTopics(topics) {
             body.appendChild(list);
         }
 
+        const diveButton = notesElement("button", "notes-dive-button", "Deep Dive");
+
+        diveButton.type = "button";
+        diveButton.addEventListener("click", (event) => {
+            event.stopPropagation();
+            openDeepDive(topic);
+        });
+
+        body.appendChild(diveButton);
+
+        const diagrams = Array.isArray(topic.diagrams) ? topic.diagrams : [];
+
+        for (const diagram of diagrams) {
+            if (!diagram?.mermaid) continue;
+
+            const box = notesElement("div", "notes-diagram notes-topic-diagram");
+
+            if (diagram.title) {
+                box.appendChild(
+                    notesElement("p", "notes-diagram-title", diagram.title)
+                );
+            }
+
+            const holder = notesElement("div", "notes-diagram-holder");
+
+            box.appendChild(holder);
+            body.appendChild(box);
+
+            renderNotesDiagram(diagram.mermaid, holder, box);
+        }
+
         row.appendChild(time);
         row.appendChild(body);
 
@@ -1629,15 +1665,2359 @@ async function renderNotesDiagram(definition, container, section) {
         mermaidReady = true;
     }
 
+    const renderId = `notes-diagram-${Date.now()}-${notesDiagramCounter++}`;
+
+    /*
+     * 1. Syntax-check BEFORE rendering.
+     * parse() fails without touching the DOM, so a broken diagram
+     * never leaves mermaid's error bomb on the page.
+     */
+    if (typeof mermaid.parse === "function") {
+        try {
+            const valid = await mermaid.parse(definition, {
+                suppressErrors: true,
+            });
+
+            if (!valid) {
+                console.warn("Diagram failed syntax check, hiding it.");
+                section.remove();
+                return;
+            }
+        } catch (error) {
+            console.warn("Diagram syntax check failed:", error);
+            section.remove();
+            return;
+        }
+    }
+
+    /*
+     * 2. Render. If this still fails, sweep the temporary element
+     * mermaid leaves behind (its id is "d" + renderId).
+     */
     try {
-        const { svg } = await mermaid.render(
-            `notes-diagram-${Date.now()}`,
-            definition
-        );
+        const { svg } = await mermaid.render(renderId, definition);
 
         container.innerHTML = svg;
     } catch (error) {
         console.warn("Diagram rendering failed:", error);
+
         section.remove();
+
+        document
+            .getElementById(`d${renderId}`)
+            ?.remove();
     }
 }
+
+
+/* ==========================================================================
+   Deep dive canvas
+   ========================================================================== */
+
+const diveOverlay = document.getElementById("dive-overlay");
+const diveViewport = document.getElementById("dive-viewport");
+const diveWorld = document.getElementById("dive-world");
+const diveCards = document.getElementById("dive-cards");
+const diveInk = document.getElementById("dive-ink");
+const diveTitle = document.getElementById("dive-title");
+const diveLoading = document.getElementById("dive-loading");
+const diveError = document.getElementById("dive-error");
+const diveErrorMessage = document.getElementById("dive-error-message");
+const diveRetryButton = document.getElementById("dive-retry-button");
+const divePenToggle = document.getElementById("dive-pen-toggle");
+const diveClearInk = document.getElementById("dive-clear-ink");
+const diveResetLayout = document.getElementById("dive-reset-layout");
+const diveCloseButton = document.getElementById("dive-close");
+const diveZoomIn = document.getElementById("dive-zoom-in");
+const diveZoomOut = document.getElementById("dive-zoom-out");
+
+/*
+ * World size. Must match .dive-world width/height in style.css.
+ */
+const DIVE_WORLD_WIDTH = 4200;
+const DIVE_WORLD_HEIGHT = 2800;
+
+let diveOpen = false;
+let divePanX = 60;
+let divePanY = 60;
+let diveZoom = 1;
+let divePenActive = false;
+let diveCurrentTopic = null;
+let diveLastData = null;
+let diveCache = new Map();
+let diveRequestToken = 0;
+
+let diveInkDrawing = false;
+let diveLastInkPoint = null;
+
+
+diveCloseButton?.addEventListener("click", closeDive);
+divePenToggle?.addEventListener("click", () => setDivePen(!divePenActive));
+
+diveClearInk?.addEventListener("click", () => {
+    diveInk
+        ?.getContext("2d")
+        .clearRect(0, 0, DIVE_WORLD_WIDTH, DIVE_WORLD_HEIGHT);
+});
+
+diveResetLayout?.addEventListener("click", () => {
+    if (diveLastData) buildDiveLayout(diveLastData);
+});
+
+diveZoomIn?.addEventListener("click", () => diveZoomBy(1.2));
+diveZoomOut?.addEventListener("click", () => diveZoomBy(1 / 1.2));
+
+diveRetryButton?.addEventListener("click", () => {
+    if (diveCurrentTopic) openDeepDive(diveCurrentTopic);
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && diveOverlay && !diveOverlay.hidden) {
+        closeDive();
+    }
+});
+
+diveViewport?.addEventListener("wheel", onDiveWheel, { passive: false });
+diveViewport?.addEventListener("pointerdown", onDivePointerDown);
+
+diveInk?.addEventListener("pointerdown", onDiveInkDown);
+diveInk?.addEventListener("pointermove", onDiveInkMove);
+diveInk?.addEventListener("pointerup", onDiveInkUp);
+diveInk?.addEventListener("pointercancel", onDiveInkUp);
+
+initDiveInk();
+
+
+function initDiveInk() {
+    if (!diveInk) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+
+    diveInk.width = DIVE_WORLD_WIDTH * dpr;
+    diveInk.height = DIVE_WORLD_HEIGHT * dpr;
+    diveInk.style.width = `${DIVE_WORLD_WIDTH}px`;
+    diveInk.style.height = `${DIVE_WORLD_HEIGHT}px`;
+
+    diveInk.getContext("2d").scale(dpr, dpr);
+}
+
+
+function openDeepDive(topic) {
+    if (!diveOverlay) return;
+
+    diveCurrentTopic = topic;
+
+    diveOverlay.hidden = false;
+    diveOpen = true;
+    document.body.classList.add("dive-locked");
+    setDivePen(false);
+
+    diveTitle.textContent =
+        `Deep Dive — ${topic.name || "Topic"}`;
+
+    setAssistantTopic(topic);
+    syncDivePlayback();
+    syncAssistantAvailability();
+
+    const key = `${topic.name || ""}::${Number(topic.start || 0).toFixed(2)}`;
+
+    if (diveCache.has(key)) {
+        renderDive(diveCache.get(key));
+        return;
+    }
+
+    if (!analysisId) {
+        showDiveError("No analysis is available. Please analyze the audio again.");
+        return;
+    }
+
+    requestDeepDive(topic, key);
+}
+
+
+async function requestDeepDive(topic, key) {
+    const token = ++diveRequestToken;
+
+    showDiveLoading();
+
+    try {
+        const response = await fetch("/api/deepdive", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+                analysis_id: analysisId,
+                name: topic.name,
+                start: topic.start,
+            }),
+        });
+
+        let data = null;
+
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
+
+        if (token !== diveRequestToken) {
+            return;
+        }
+
+        if (response.ok && data && data.success === true) {
+            diveCache.set(key, data.deep_dive);
+            renderDive(data.deep_dive);
+            return;
+        }
+
+        showDiveError(getDiveErrorMessage(response, data));
+    } catch (error) {
+        if (token !== diveRequestToken) {
+            return;
+        }
+
+        console.error("Deep dive request failed:", error);
+
+        showDiveError(
+            "Unable to connect to the deep dive service. Please try again."
+        );
+    }
+}
+
+
+function showDiveLoading() {
+    if (diveLoading) diveLoading.hidden = false;
+    if (diveError) diveError.hidden = true;
+    if (diveCards) diveCards.innerHTML = "";
+}
+
+
+function showDiveError(message) {
+    if (diveLoading) diveLoading.hidden = true;
+    if (diveError) diveError.hidden = false;
+    if (diveErrorMessage) diveErrorMessage.textContent = message;
+}
+
+
+function renderDive(dive) {
+    if (diveLoading) diveLoading.hidden = true;
+    if (diveError) diveError.hidden = true;
+
+    diveLastData = dive;
+
+    clearDiveInk();
+    buildDiveLayout(dive);
+
+    divePanX = 60;
+    divePanY = 60;
+    diveZoom = 1;
+    applyDiveTransform();
+}
+
+
+function getDiveErrorMessage(response, data) {
+    if (
+        data &&
+        typeof data.error === "string" &&
+        data.error.trim()
+    ) {
+        return data.error;
+    }
+
+    switch (response.status) {
+        case 400:
+            return (
+                "This topic doesn't have enough transcript content "
+                + "for a deep dive."
+            );
+
+        case 404:
+            return (
+                "This topic or analysis is no longer available. "
+                + "Please analyze the audio again."
+            );
+
+        case 503:
+            return (
+                "The deep dive service is temporarily unavailable. "
+                + "Please try again shortly."
+            );
+
+        case 500:
+            return "The deep dive could not be generated. Please try again.";
+
+        default:
+            return (
+                "Something went wrong while generating the deep dive. "
+                + "Please try again."
+            );
+    }
+}
+
+
+function closeDive() {
+    diveRequestToken += 1;
+    diveOpen = false;
+    diveCurrentTopic = null;
+
+    if (diveOverlay) diveOverlay.hidden = true;
+
+    document.body.classList.remove("dive-locked");
+    setDivePen(false);
+
+    closeAssistant();
+}
+
+
+function setDivePen(active) {
+    divePenActive = active;
+
+    divePenToggle?.classList.toggle("active", active);
+    diveWorld?.classList.toggle("pen-active", active);
+}
+
+
+function clearDiveInk() {
+    diveInk
+        ?.getContext("2d")
+        .clearRect(0, 0, DIVE_WORLD_WIDTH, DIVE_WORLD_HEIGHT);
+}
+
+
+/* --------------------------------------------------------------------------
+   Deep dive layout + cards
+   -------------------------------------------------------------------------- */
+
+function buildDiveLayout(dive) {
+    if (!diveCards) return;
+
+    diveCards.innerHTML = "";
+
+    const columns = [
+        { x: 40, y: 40, w: 400 },
+        { x: 480, y: 40, w: 400 },
+        { x: 920, y: 40, w: 400 },
+        { x: 1360, y: 40, w: 460 },
+    ];
+
+    const place = (column, build) => {
+        const card = build(column.w);
+
+        card.style.left = `${column.x}px`;
+        card.style.top = `${column.y}px`;
+        card.style.width = `${column.w}px`;
+
+        diveCards.appendChild(card);
+
+        column.y += card.offsetHeight + 36;
+    };
+
+    place(columns[0], (w) => buildDiveOverviewCard(dive, w));
+
+    const sections = Array.isArray(dive.sections) ? dive.sections : [];
+
+    sections
+        .slice(0, 2)
+        .forEach((section) => place(columns[1], (w) => buildDiveSectionCard(section, w)));
+
+    sections
+        .slice(2)
+        .forEach((section) => place(columns[2], (w) => buildDiveSectionCard(section, w)));
+
+    const connections =
+        Array.isArray(dive.connections_to_lecture)
+            ? dive.connections_to_lecture
+            : [];
+
+    if (connections.length) {
+        place(columns[1], (w) => buildDiveConnectionsCard(connections, w));
+    }
+
+    const questions =
+        Array.isArray(dive.further_questions) ? dive.further_questions : [];
+
+    if (questions.length) {
+        place(columns[2], (w) => buildDiveQuestionsCard(questions, w));
+    }
+
+    const diagrams = Array.isArray(dive.diagrams) ? dive.diagrams : [];
+
+    diagrams.forEach((diagram) => place(columns[3], (w) => buildDiveDiagramCard(diagram, w)));
+
+    const references =
+        Array.isArray(dive.references) ? dive.references : [];
+
+    if (references.length) {
+        place(columns[3], (w) => buildDiveReferencesCard(references, w));
+    }
+}
+
+
+function buildDiveOverviewCard(dive, width) {
+    const card = notesElement("div", "dive-card");
+
+    card.dataset.diveWidth = width;
+
+    card.appendChild(notesElement("p", "panel-label", "OVERVIEW"));
+    card.appendChild(notesElement("h4", null, dive.title || "Deep dive"));
+
+    if (dive.overview) {
+        card.appendChild(notesElement("p", null, dive.overview));
+    }
+
+    return card;
+}
+
+
+function buildDiveSectionCard(section, width) {
+    const card = notesElement("div", "dive-card");
+
+    card.dataset.diveWidth = width;
+
+    card.appendChild(notesElement("h4", null, section.heading || ""));
+
+    if (section.body) {
+        card.appendChild(notesElement("p", null, section.body));
+    }
+
+    return card;
+}
+
+
+function buildDiveDiagramCard(diagram, width) {
+    const card = notesElement("div", "dive-card");
+
+    card.dataset.diveWidth = width;
+
+    card.appendChild(notesElement("p", "panel-label", "DIAGRAM"));
+
+    if (diagram.title) {
+        card.appendChild(notesElement("h4", null, diagram.title));
+    }
+
+    const holder = notesElement("div", "notes-diagram-holder");
+
+    card.appendChild(holder);
+
+    renderNotesDiagram(diagram.mermaid || "", holder, card);
+
+    return card;
+}
+
+
+function buildDiveConnectionsCard(connections, width) {
+    const card = notesElement("div", "dive-card");
+
+    card.dataset.diveWidth = width;
+
+    card.appendChild(notesElement("p", "panel-label", "FROM THE RECORDING"));
+
+    for (const connection of connections) {
+        const row = notesElement("div", "dive-connection");
+
+        row.appendChild(notesElement("p", null, connection.text || ""));
+
+        if (
+            connection.timestamp !== null &&
+            connection.timestamp !== undefined
+        ) {
+            const time = notesTimeButton(
+                formatTime(connection.timestamp),
+                connection.timestamp
+            );
+
+            time.addEventListener("click", () => closeDive());
+
+            row.appendChild(time);
+        }
+
+        card.appendChild(row);
+    }
+
+    return card;
+}
+
+
+function buildDiveReferencesCard(references, width) {
+    const card = notesElement("div", "dive-card");
+
+    card.dataset.diveWidth = width;
+
+    card.appendChild(notesElement("p", "panel-label", "REFERENCES"));
+
+    for (const reference of references) {
+        const row = notesElement("div", "dive-ref");
+
+        const nameRow = notesElement("p", "dive-ref-name", reference.name || "");
+        card.appendChild(nameRow);
+
+        if (reference.why) {
+            card.appendChild(notesElement("p", null, reference.why));
+        }
+
+        if (reference.search_query) {
+            const link = notesElement(
+                "a",
+                "dive-ref-link",
+                "Search ↗"
+            );
+
+            link.href =
+                "https://www.google.com/search?q="
+                + encodeURIComponent(reference.search_query);
+            link.target = "_blank";
+            link.rel = "noopener";
+
+            row.appendChild(link);
+        }
+
+        card.appendChild(row);
+    }
+
+    return card;
+}
+
+
+function buildDiveQuestionsCard(questions, width) {
+    const card = notesElement("div", "dive-card");
+
+    card.dataset.diveWidth = width;
+
+    card.appendChild(notesElement("p", "panel-label", "EXPLORE FURTHER"));
+
+    const list = notesElement("ul", "notes-points");
+
+    for (const question of questions) {
+        list.appendChild(notesElement("li", null, question));
+    }
+
+    card.appendChild(list);
+
+    return card;
+}
+
+
+/* --------------------------------------------------------------------------
+   Pan / zoom / drag
+   -------------------------------------------------------------------------- */
+
+function applyDiveTransform() {
+    if (!diveWorld) return;
+
+    diveWorld.style.transform =
+        `translate(${divePanX}px, ${divePanY}px) scale(${diveZoom})`;
+}
+
+
+function diveZoomBy(factor) {
+    if (!diveViewport) return;
+
+    const rect = diveViewport.getBoundingClientRect();
+    const sx = rect.width / 2;
+    const sy = rect.height / 2;
+
+    const wx = (sx - divePanX) / diveZoom;
+    const wy = (sy - divePanY) / diveZoom;
+
+    diveZoom = Math.min(2.5, Math.max(0.35, diveZoom * factor));
+
+    divePanX = sx - wx * diveZoom;
+    divePanY = sy - wy * diveZoom;
+
+    applyDiveTransform();
+}
+
+
+function onDiveWheel(event) {
+    if (!diveOpen) return;
+
+    event.preventDefault();
+
+    const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+
+    const rect = diveViewport.getBoundingClientRect();
+    const sx = event.clientX - rect.left;
+    const sy = event.clientY - rect.top;
+
+    const wx = (sx - divePanX) / diveZoom;
+    const wy = (sy - divePanY) / diveZoom;
+
+    diveZoom = Math.min(2.5, Math.max(0.35, diveZoom * factor));
+
+    divePanX = sx - wx * diveZoom;
+    divePanY = sy - wy * diveZoom;
+
+    applyDiveTransform();
+}
+
+
+function onDivePointerDown(event) {
+    if (!diveOpen || divePenActive) return;
+
+    const card = event.target.closest(".dive-card");
+
+    if (card) {
+        startDiveCardDrag(event, card);
+        return;
+    }
+
+    if (event.target.closest(".dive-state")) return;
+
+    startDivePan(event);
+}
+
+
+function startDivePan(event) {
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const originX = divePanX;
+    const originY = divePanY;
+
+    diveViewport.setPointerCapture(event.pointerId);
+
+    const move = (moveEvent) => {
+        divePanX = originX + (moveEvent.clientX - startX);
+        divePanY = originY + (moveEvent.clientY - startY);
+        applyDiveTransform();
+    };
+
+    const up = () => {
+        diveViewport.removeEventListener("pointermove", move);
+        diveViewport.removeEventListener("pointerup", up);
+        diveViewport.removeEventListener("pointercancel", up);
+    };
+
+    diveViewport.addEventListener("pointermove", move);
+    diveViewport.addEventListener("pointerup", up);
+    diveViewport.addEventListener("pointercancel", up);
+}
+
+
+function startDiveCardDrag(event, card) {
+    if (event.target.closest("button, a, input, textarea")) return;
+
+    event.stopPropagation();
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const originX = parseFloat(card.style.left) || 0;
+    const originY = parseFloat(card.style.top) || 0;
+
+    card.setPointerCapture(event.pointerId);
+    card.classList.add("dragging");
+
+    const move = (moveEvent) => {
+        card.style.left =
+            `${originX + (moveEvent.clientX - startX) / diveZoom}px`;
+        card.style.top =
+            `${originY + (moveEvent.clientY - startY) / diveZoom}px`;
+    };
+
+    const up = () => {
+        card.classList.remove("dragging");
+        card.removeEventListener("pointermove", move);
+        card.removeEventListener("pointerup", up);
+        card.removeEventListener("pointercancel", up);
+    };
+
+    card.addEventListener("pointermove", move);
+    card.addEventListener("pointerup", up);
+    card.addEventListener("pointercancel", up);
+}
+
+
+/* --------------------------------------------------------------------------
+   Pen layer
+   -------------------------------------------------------------------------- */
+
+function diveEventToWorld(event) {
+    const rect = diveViewport.getBoundingClientRect();
+
+    return {
+        x: (event.clientX - rect.left - divePanX) / diveZoom,
+        y: (event.clientY - rect.top - divePanY) / diveZoom,
+    };
+}
+
+
+function onDiveInkDown(event) {
+    if (!divePenActive) return;
+
+    event.preventDefault();
+
+    diveInk.setPointerCapture(event.pointerId);
+    diveInkDrawing = true;
+
+    diveLastInkPoint = diveEventToWorld(event);
+
+    const context = diveInk.getContext("2d");
+
+    context.fillStyle = "#050505";
+    context.beginPath();
+    context.arc(
+        diveLastInkPoint.x,
+        diveLastInkPoint.y,
+        1.4,
+        0,
+        Math.PI * 2
+    );
+    context.fill();
+}
+
+
+function onDiveInkMove(event) {
+    if (!diveInkDrawing || !diveLastInkPoint) return;
+
+    const points =
+        event.getCoalescedEvents
+            ? event.getCoalescedEvents()
+            : [event];
+
+    const context = diveInk.getContext("2d");
+
+    context.strokeStyle = "#050505";
+    context.lineWidth = 2.6;
+    context.lineCap = "round";
+    context.lineJoin = "round";
+
+    context.beginPath();
+    context.moveTo(diveLastInkPoint.x, diveLastInkPoint.y);
+
+    for (const point of points) {
+        const world = diveEventToWorld(point);
+
+        context.lineTo(world.x, world.y);
+
+        diveLastInkPoint = world;
+    }
+
+    context.stroke();
+}
+
+
+function onDiveInkUp() {
+    diveInkDrawing = false;
+    diveLastInkPoint = null;
+}
+
+
+/* ==========================================================================
+   Recording assistant (voice-to-voice)
+   ========================================================================== */
+
+const divePlayToggle = document.getElementById("dive-play-toggle");
+const diveTime = document.getElementById("dive-time");
+const diveSeek = document.getElementById("dive-seek");
+const diveAiMic = document.getElementById("dive-ai-mic");
+const diveAiToggle = document.getElementById("dive-ai-toggle");
+
+const assistantPanel = document.getElementById("assistant-panel");
+const assistantTitle = document.getElementById("assistant-title");
+const assistantLog = document.getElementById("assistant-log");
+const assistantEmpty = document.getElementById("assistant-empty");
+const assistantStatus = document.getElementById("assistant-status");
+const assistantStatusText = document.getElementById("assistant-status-text");
+const assistantForm = document.getElementById("assistant-form");
+const assistantInput = document.getElementById("assistant-input");
+const assistantMic = document.getElementById("assistant-mic");
+const assistantSend = document.getElementById("assistant-send");
+const assistantStop = document.getElementById("assistant-stop");
+const assistantClose = document.getElementById("assistant-close");
+
+let assistantHistory = [];
+let assistantBusy = false;
+let assistantOpen = false;
+
+let assistantAudio = null;
+let assistantAudioURL = null;
+let assistantAudioContext = null;
+let assistantAudioGain = null;
+let assistantAudioSources = new Set();
+let assistantNextStartTime = 0;
+let assistantRequestToken = 0;
+let assistantAbortController = null;
+
+let assistantSpeechQueue = [];
+let assistantSpeechActive = false;
+let assistantSpeechStreamDone = true;
+let assistantSpeechGeneration = 0;
+let assistantBrowserSpeaking = false;
+let assistantTtsInFlight = 0;
+
+const assistantTtsPrefetchLimit = 2;
+
+let assistantLive = false;
+let assistantLiveStream = null;
+let assistantLiveContext = null;
+let assistantLiveSource = null;
+let assistantLiveAnalyser = null;
+let assistantLiveTimer = null;
+let assistantLiveRecorder = null;
+let assistantLiveChunks = [];
+let assistantLiveSpeechMs = 0;
+let assistantLiveSilenceMs = 0;
+let assistantLiveHasSpeech = false;
+let assistantLiveTtsStartedAt = 0;
+let assistantLiveProcessing = false;
+
+const ASSISTANT_VAD = {
+    speechThreshold: 0.018,
+    speakingThreshold: 0.06,
+    minSpeechMs: 140,
+    earlySpeechMs: 80,
+    bargeInMinMs: 350,
+    silenceMs: 900,
+    frameMs: 50,
+    bargeInGraceMs: 300,
+};
+
+
+/* --------------------------------------------------------------------------
+   Top-bar playback controls
+   -------------------------------------------------------------------------- */
+
+function assistantHasAudio() {
+    if (!audioElement || !audioElement.src) return false;
+
+    if (Number.isFinite(audioElement.duration)) {
+        return audioElement.duration > 0;
+    }
+
+    return audioElement.readyState >= 1;
+}
+
+
+function formatClock(seconds) {
+    const value = Math.max(0, Number(seconds) || 0);
+    const minutes = Math.floor(value / 60);
+    const secs = Math.floor(value % 60);
+
+    return (
+        `${String(minutes).padStart(2, "0")}:` +
+        `${String(secs).padStart(2, "0")}`
+    );
+}
+
+
+function syncDivePlayback() {
+    const hasAudio = assistantHasAudio();
+    const duration = hasAudio && Number.isFinite(audioElement.duration)
+        ? audioElement.duration
+        : 0;
+    const current = hasAudio ? audioElement.currentTime : 0;
+    const playing = hasAudio && !audioElement.paused;
+
+    if (divePlayToggle) {
+        divePlayToggle.disabled = !hasAudio;
+        divePlayToggle.classList.toggle("is-playing", playing);
+        divePlayToggle.setAttribute(
+            "aria-label",
+            playing ? "Pause recording" : "Play recording"
+        );
+    }
+
+    if (diveTime) {
+        diveTime.textContent =
+            `${formatClock(current)} / ${formatClock(duration)}`;
+    }
+
+    if (diveSeek) {
+        diveSeek.disabled = !hasAudio || !duration;
+        diveSeek.max = String(duration || 0);
+
+        if (document.activeElement !== diveSeek) {
+            diveSeek.value = String(current);
+        }
+    }
+}
+
+
+function toggleDivePlayback() {
+    if (!assistantHasAudio()) return;
+
+    if (audioElement.paused) {
+        interruptAssistantAnswer();
+        audioElement.play().catch(() => {});
+    } else {
+        audioElement.pause();
+    }
+}
+
+
+divePlayToggle?.addEventListener("click", toggleDivePlayback);
+
+diveSeek?.addEventListener("input", () => {
+    if (!assistantHasAudio()) return;
+    audioElement.currentTime = Number(diveSeek.value) || 0;
+});
+
+["loadedmetadata", "durationchange", "timeupdate", "play", "pause", "ended", "emptied"]
+    .forEach((eventName) => {
+        audioElement?.addEventListener(eventName, syncDivePlayback);
+    });
+
+
+/* --------------------------------------------------------------------------
+   Panel state
+   -------------------------------------------------------------------------- */
+
+function setAssistantStatus(text) {
+    if (!assistantStatus) return;
+
+    if (!text) {
+        assistantStatus.hidden = true;
+        return;
+    }
+
+    assistantStatus.hidden = false;
+
+    if (assistantStatusText) {
+        assistantStatusText.textContent = text;
+    }
+}
+
+
+function setAssistantTopic(topic) {
+    if (!assistantTitle) return;
+
+    const name = String(topic?.name || "").trim();
+
+    assistantTitle.textContent = name
+        ? `Ask about “${name}”`
+        : "Ask about this recording";
+}
+
+
+function assistantTopicContext() {
+    if (!diveCurrentTopic) return null;
+
+    const name = String(diveCurrentTopic.name || "").trim();
+
+    if (!name) return null;
+
+    return {
+        name,
+        start: Number(diveCurrentTopic.start) || 0,
+        end: Number(diveCurrentTopic.end) || 0,
+        summary: String(diveCurrentTopic.summary || ""),
+    };
+}
+
+
+function syncAssistantAvailability() {
+    const ready = Boolean(analysisId);
+
+    if (diveAiMic) diveAiMic.disabled = !ready;
+    if (assistantMic) assistantMic.disabled = !ready;
+    if (assistantInput) assistantInput.disabled = !ready;
+
+    if (assistantSend) {
+        assistantSend.disabled = !ready || assistantBusy;
+    }
+}
+
+
+function openAssistant() {
+    if (!assistantPanel) return;
+
+    assistantPanel.hidden = false;
+    assistantOpen = true;
+
+    diveAiToggle?.classList.add("active");
+    diveAiToggle?.setAttribute("aria-expanded", "true");
+
+    setAssistantTopic(diveCurrentTopic);
+    syncAssistantAvailability();
+
+    requestAnimationFrame(() => assistantInput?.focus());
+}
+
+
+function closeAssistant() {
+    if (!assistantPanel) return;
+
+    assistantPanel.hidden = true;
+    assistantOpen = false;
+
+    diveAiToggle?.classList.remove("active");
+    diveAiToggle?.setAttribute("aria-expanded", "false");
+
+    assistantRequestToken += 1;
+    assistantBusy = false;
+
+    if (assistantAbortController) {
+        assistantAbortController.abort();
+        assistantAbortController = null;
+    }
+
+    if (assistantSend) assistantSend.disabled = false;
+
+    stopAssistantLive();
+    stopAssistantSpeech();
+    setAssistantStatus(null);
+}
+
+
+function toggleAssistant() {
+    if (assistantOpen) {
+        closeAssistant();
+    } else {
+        openAssistant();
+    }
+}
+
+
+function resetAssistant() {
+    assistantRequestToken += 1;
+    assistantHistory = [];
+    assistantBusy = false;
+
+    if (assistantAbortController) {
+        assistantAbortController.abort();
+        assistantAbortController = null;
+    }
+
+    stopAssistantLive();
+    stopAssistantSpeech();
+
+    assistantLog
+        ?.querySelectorAll(".assistant-message")
+        .forEach((element) => element.remove());
+
+    if (assistantEmpty) assistantEmpty.hidden = false;
+    if (assistantInput) assistantInput.value = "";
+    if (assistantSend) assistantSend.disabled = false;
+
+    setAssistantStatus(null);
+    closeAssistant();
+    syncAssistantAvailability();
+}
+
+
+/* --------------------------------------------------------------------------
+   Messages
+   -------------------------------------------------------------------------- */
+
+function assistantAppendMessage(role, text) {
+    if (assistantEmpty) assistantEmpty.hidden = true;
+
+    const message = document.createElement("div");
+    message.className = `assistant-message assistant-message-${role}`;
+
+    const bubble = document.createElement("div");
+    bubble.className = "assistant-bubble";
+    bubble.textContent = text;
+
+    message.appendChild(bubble);
+    assistantLog?.appendChild(message);
+
+    if (assistantLog) {
+        assistantLog.scrollTop = assistantLog.scrollHeight;
+    }
+
+    return message;
+}
+
+
+function assistantRenderNotice(message, text) {
+    if (!message || !text) return message;
+
+    let notice = message.querySelector(".assistant-notice");
+
+    if (!notice) {
+        notice = document.createElement("div");
+        notice.className = "assistant-notice";
+        message.insertBefore(notice, message.firstChild);
+    }
+
+    notice.textContent = text;
+
+    return message;
+}
+
+
+function assistantRenderCitations(message, citations) {
+    if (!message || !Array.isArray(citations) || !citations.length) {
+        return message;
+    }
+
+    const sources = document.createElement("div");
+    sources.className = "assistant-citations";
+
+    const label = document.createElement("span");
+    label.className = "assistant-citations-label";
+    label.textContent = "Sources";
+    sources.appendChild(label);
+
+    citations.slice(0, 5).forEach((citation) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "assistant-citation";
+        chip.textContent =
+            `${formatClock(citation.start)} · ${citation.speaker || "speaker"}`;
+        chip.title = citation.text || "";
+
+        chip.addEventListener("click", () => {
+            interruptAssistantAnswer();
+            seekAudio(citation.start);
+            syncDivePlayback();
+        });
+
+        sources.appendChild(chip);
+    });
+
+    message.appendChild(sources);
+
+    if (assistantLog) {
+        assistantLog.scrollTop = assistantLog.scrollHeight;
+    }
+
+    return message;
+}
+
+
+function assistantAppendAnswer(answer, citations, notice) {
+    const message = assistantAppendMessage("assistant", answer);
+
+    if (notice) {
+        assistantRenderNotice(message, notice);
+    }
+
+    return assistantRenderCitations(message, citations);
+}
+
+
+function assistantAppendError(text) {
+    assistantAppendMessage("error", text);
+}
+
+
+/* --------------------------------------------------------------------------
+   Asking
+   -------------------------------------------------------------------------- */
+
+async function askAssistant(question) {
+    const text = String(question || "").trim();
+
+    if (!text) return;
+
+    if (!analysisId) {
+        openAssistant();
+        assistantAppendError(
+            "No analysis is available. Please analyze the audio again."
+        );
+        return;
+    }
+
+    if (assistantAbortController) {
+        assistantAbortController.abort();
+    }
+
+    const controller = new AbortController();
+    assistantAbortController = controller;
+
+    openAssistant();
+    stopAssistantSpeech();
+    assistantTtsDisabled = false;
+    assistantSpeechStreamDone = false;
+
+    const token = ++assistantRequestToken;
+    const history = assistantHistory.slice(-6);
+
+    assistantBusy = true;
+    if (assistantSend) assistantSend.disabled = true;
+    if (assistantInput) assistantInput.value = "";
+    syncAssistantStopButton();
+
+    assistantAppendMessage("user", text);
+    assistantHistory.push({ role: "user", content: text });
+    if (assistantHistory.length > 20) {
+        assistantHistory = assistantHistory.slice(-20);
+    }
+
+    setAssistantStatus("Thinking…");
+
+    let answer = "";
+    let citations = [];
+    let notice = "";
+    let speechQueued = false;
+    let assistantMessage = null;
+    let bubble = null;
+
+    try {
+        const response = await fetch("/api/assistant/ask_stream", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+                analysis_id: analysisId,
+                question: text,
+                topic: assistantTopicContext(),
+                history,
+            }),
+            signal: controller.signal,
+        });
+
+        if (!response.ok || !response.body) {
+            let detail = "";
+
+            try {
+                const data = await response.json();
+                detail = data?.error || "";
+            } catch {
+                /* ignore */
+            }
+
+            if (token !== assistantRequestToken) return;
+
+            assistantAppendError(
+                detail
+                || "The assistant could not answer that question."
+            );
+            setAssistantStatus(null);
+            return;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+            const { value, done } = await reader.read();
+
+            if (done) break;
+
+            if (token !== assistantRequestToken) {
+                try {
+                    reader.cancel();
+                } catch {
+                    /* ignore */
+                }
+                return;
+            }
+
+            buffer += decoder.decode(value, { stream: true });
+
+            let newline = buffer.indexOf("\n");
+
+            while (newline >= 0) {
+                const line = buffer.slice(0, newline).trim();
+                buffer = buffer.slice(newline + 1);
+                newline = buffer.indexOf("\n");
+
+                if (!line) continue;
+
+                let event = null;
+
+                try {
+                    event = JSON.parse(line);
+                } catch {
+                    continue;
+                }
+
+                if (token !== assistantRequestToken) return;
+
+                if (event.type === "citations") {
+                    citations = Array.isArray(event.citations)
+                        ? event.citations
+                        : [];
+                } else if (event.type === "notice") {
+                    notice = String(event.message || "").trim();
+
+                    if (notice && assistantMessage) {
+                        assistantRenderNotice(assistantMessage, notice);
+                    }
+                } else if (event.type === "token") {
+                    const chunk = String(event.text || "");
+
+                    if (!chunk) continue;
+
+                    answer += chunk;
+
+                    if (!assistantMessage) {
+                        assistantMessage = assistantAppendMessage(
+                            "assistant",
+                            ""
+                        );
+                        bubble = assistantMessage.querySelector(
+                            ".assistant-bubble"
+                        );
+
+                        if (notice) {
+                            assistantRenderNotice(assistantMessage, notice);
+                        }
+
+                        setAssistantStatus(null);
+                    }
+
+                    if (bubble) {
+                        bubble.textContent += chunk;
+                        if (assistantLog) {
+                            assistantLog.scrollTop = assistantLog.scrollHeight;
+                        }
+                    }
+                } else if (event.type === "sentence") {
+                    const sentence = String(event.text || "").trim();
+
+                    if (sentence) {
+                        speechQueued = true;
+                        enqueueAssistantSpeech(sentence);
+                    }
+                } else if (event.type === "error") {
+                    assistantAppendError(
+                        String(event.message || "The assistant could not answer.")
+                    );
+                    setAssistantStatus(null);
+                } else if (event.type === "done") {
+                    if (event.answer) {
+                        answer = String(event.answer);
+                    }
+                }
+            }
+        }
+
+        if (token !== assistantRequestToken) return;
+
+        answer = answer.trim();
+
+        if (!answer) {
+            assistantAppendError("The assistant returned an empty answer.");
+            setAssistantStatus(null);
+            return;
+        }
+
+        if (!assistantMessage) {
+            assistantMessage = assistantAppendAnswer(
+                answer,
+                citations,
+                notice
+            );
+        } else {
+            if (notice) {
+                assistantRenderNotice(assistantMessage, notice);
+            }
+            assistantRenderCitations(assistantMessage, citations);
+        }
+
+        assistantHistory.push({ role: "assistant", content: answer });
+        if (assistantHistory.length > 20) {
+            assistantHistory = assistantHistory.slice(-20);
+        }
+
+        if (!speechQueued) {
+            enqueueAssistantSpeech(answer);
+        }
+
+        assistantSpeechStreamDone = true;
+        processAssistantSpeechQueue();
+
+        if (
+            !speechQueued
+            && !assistantLive
+            && !assistantIsSpeaking()
+            && !assistantSpeechQueue.length
+        ) {
+            setAssistantStatus(null);
+        }
+    } catch (error) {
+        if (error?.name === "AbortError") return;
+        if (token !== assistantRequestToken) return;
+
+        console.error("Assistant request failed:", error);
+
+        assistantAppendError(
+            "Unable to connect to the assistant service. Please try again."
+        );
+        setAssistantStatus(null);
+    } finally {
+        if (token === assistantRequestToken) {
+            assistantBusy = false;
+            if (assistantSend) assistantSend.disabled = false;
+            assistantSpeechStreamDone = true;
+            processAssistantSpeechQueue();
+            syncAssistantStopButton();
+        }
+
+        if (assistantAbortController === controller) {
+            assistantAbortController = null;
+        }
+    }
+}
+
+
+/* --------------------------------------------------------------------------
+   Spoken questions (live, VAD-driven)
+   -------------------------------------------------------------------------- */
+
+function assistantMicSupportMessage() {
+    if (!window.isSecureContext) {
+        return (
+            "Microphone access needs HTTPS or localhost. "
+            + "Open http://localhost:5000 on this machine (not the LAN IP), "
+            + "serve the app over HTTPS, or enable "
+            + "chrome://flags/#unsafely-treat-insecure-origin-as-secure "
+            + "for this address."
+        );
+    }
+
+    const hasGetUserMedia = Boolean(
+        navigator.mediaDevices?.getUserMedia
+        || navigator.getUserMedia
+        || navigator.webkitGetUserMedia
+        || navigator.mozGetUserMedia
+    );
+
+    if (!hasGetUserMedia) {
+        return (
+            "This browser does not support microphone capture. "
+            + "Try Chrome, Edge, or Firefox."
+        );
+    }
+
+    if (typeof MediaRecorder === "undefined") {
+        return (
+            "This browser does not support audio recording. "
+            + "Try Chrome, Edge, or Firefox."
+        );
+    }
+
+    if (
+        typeof window.AudioContext === "undefined"
+        && typeof window.webkitAudioContext === "undefined"
+    ) {
+        return (
+            "This browser does not support live audio analysis. "
+            + "Try Chrome, Edge, or Firefox."
+        );
+    }
+
+    return null;
+}
+
+
+function getAssistantUserMedia(constraints) {
+    if (navigator.mediaDevices?.getUserMedia) {
+        return navigator.mediaDevices.getUserMedia(constraints);
+    }
+
+    const legacy = navigator.getUserMedia
+        || navigator.webkitGetUserMedia
+        || navigator.mozGetUserMedia;
+
+    if (!legacy) {
+        return Promise.reject(
+            new DOMException(
+                "Microphone capture is unavailable.",
+                "NotSupportedError"
+            )
+        );
+    }
+
+    return new Promise((resolve, reject) => {
+        legacy.call(navigator, constraints, resolve, reject);
+    });
+}
+
+
+async function toggleAssistantLive() {
+    if (assistantLive) {
+        stopAssistantLive();
+        return;
+    }
+
+    await startAssistantLive();
+}
+
+
+async function startAssistantLive() {
+    if (!analysisId) {
+        openAssistant();
+        assistantAppendError("Analyze a recording first.");
+        return;
+    }
+
+    const supportMessage = assistantMicSupportMessage();
+
+    if (supportMessage) {
+        openAssistant();
+        assistantAppendError(supportMessage);
+        return;
+    }
+
+    ensureAssistantAudioContext();
+
+    openAssistant();
+    stopAssistantSpeech();
+
+    if (audioElement && !audioElement.paused) {
+        audioElement.pause();
+    }
+
+    setAssistantStatus("Starting microphone…");
+
+    try {
+        const stream = await getAssistantUserMedia({
+            audio: {
+                channelCount: 1,
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+            },
+        });
+
+        if (!assistantOpen) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+        }
+
+        const AudioContextClass =
+            window.AudioContext || window.webkitAudioContext;
+
+        assistantLiveStream = stream;
+        assistantLiveContext = new AudioContextClass();
+
+        if (assistantLiveContext.state === "suspended") {
+            await assistantLiveContext.resume();
+        }
+
+        assistantLiveSource = assistantLiveContext.createMediaStreamSource(
+            stream
+        );
+        assistantLiveAnalyser = assistantLiveContext.createAnalyser();
+        assistantLiveAnalyser.fftSize = 1024;
+        assistantLiveSource.connect(assistantLiveAnalyser);
+
+        assistantLive = true;
+        assistantLiveSpeechMs = 0;
+        assistantLiveSilenceMs = 0;
+        assistantLiveHasSpeech = false;
+        assistantLiveProcessing = false;
+        assistantLiveTtsStartedAt = 0;
+
+        assistantMic?.classList.add("is-recording");
+        diveAiMic?.classList.add("is-recording");
+        assistantMic?.setAttribute("aria-label", "Stop listening");
+        diveAiMic?.setAttribute("aria-label", "Stop listening");
+
+        setAssistantStatus("Listening…");
+
+        assistantLiveTimer = setInterval(
+            assistantVadTick,
+            ASSISTANT_VAD.frameMs
+        );
+    } catch (error) {
+        console.error("Assistant microphone failed:", error);
+        stopAssistantLive();
+
+        const name = error?.name || "";
+
+        if (name === "NotAllowedError" || name === "SecurityError") {
+            assistantAppendError(
+                "Microphone access was denied. Allow the microphone for "
+                + "this site in your browser settings."
+            );
+        } else if (
+            name === "NotFoundError"
+            || name === "DevicesNotFoundError"
+        ) {
+            assistantAppendError(
+                "No microphone was found. Connect a microphone and try again."
+            );
+        } else if (
+            name === "NotReadableError"
+            || name === "TrackStartError"
+        ) {
+            assistantAppendError(
+                "The microphone is already in use by another app."
+            );
+        } else {
+            assistantAppendError("Unable to access the microphone.");
+        }
+
+        setAssistantStatus(null);
+    }
+}
+
+
+function stopAssistantLive() {
+    assistantLive = false;
+
+    if (assistantLiveTimer) {
+        clearInterval(assistantLiveTimer);
+        assistantLiveTimer = null;
+    }
+
+    if (assistantLiveRecorder?.state === "recording") {
+        try {
+            assistantLiveRecorder.assistantCancel = true;
+            assistantLiveRecorder.stop();
+        } catch {
+            /* ignore */
+        }
+    }
+
+    assistantLiveRecorder = null;
+    assistantLiveChunks = [];
+
+    if (assistantLiveStream) {
+        assistantLiveStream.getTracks().forEach((track) => track.stop());
+        assistantLiveStream = null;
+    }
+
+    if (assistantLiveContext) {
+        try {
+            assistantLiveContext.close();
+        } catch {
+            /* ignore */
+        }
+        assistantLiveContext = null;
+    }
+
+    assistantLiveSource = null;
+    assistantLiveAnalyser = null;
+    assistantLiveHasSpeech = false;
+    assistantLiveSpeechMs = 0;
+    assistantLiveSilenceMs = 0;
+    assistantLiveTtsStartedAt = 0;
+
+    assistantMic?.classList.remove("is-recording");
+    diveAiMic?.classList.remove("is-recording");
+    assistantMic?.setAttribute("aria-label", "Start listening");
+    diveAiMic?.setAttribute("aria-label", "Ask by voice");
+}
+
+
+function interruptAssistantAnswer() {
+    assistantRequestToken += 1;
+    assistantBusy = false;
+
+    if (assistantAbortController) {
+        assistantAbortController.abort();
+        assistantAbortController = null;
+    }
+
+    if (assistantSend) assistantSend.disabled = false;
+
+    stopAssistantSpeech();
+    syncAssistantStopButton();
+}
+
+
+function assistantVadTick() {
+    if (!assistantLive || !assistantLiveAnalyser) return;
+    if (assistantLiveProcessing) return;
+    if (audioElement && !audioElement.paused) return;
+
+    if (assistantLiveContext?.state === "suspended") {
+        assistantLiveContext.resume().catch(() => {});
+    }
+
+    const data = new Uint8Array(assistantLiveAnalyser.fftSize);
+    assistantLiveAnalyser.getByteTimeDomainData(data);
+
+    let sum = 0;
+
+    for (let index = 0; index < data.length; index += 1) {
+        const value = (data[index] - 128) / 128;
+        sum += value * value;
+    }
+
+    const rms = Math.sqrt(sum / data.length);
+    const speaking = assistantIsSpeaking();
+    const threshold = speaking
+        ? ASSISTANT_VAD.speakingThreshold
+        : ASSISTANT_VAD.speechThreshold;
+
+    if (
+        speaking
+        && assistantLiveTtsStartedAt
+        && Date.now() - assistantLiveTtsStartedAt
+            < ASSISTANT_VAD.bargeInGraceMs
+    ) {
+        return;
+    }
+
+    if (rms > threshold) {
+        assistantLiveSpeechMs += ASSISTANT_VAD.frameMs;
+        assistantLiveSilenceMs = 0;
+
+        const requiredMs = speaking
+            ? ASSISTANT_VAD.bargeInMinMs
+            : ASSISTANT_VAD.minSpeechMs;
+
+        if (
+            !speaking
+            && !assistantLiveRecorder
+            && assistantLiveSpeechMs >= ASSISTANT_VAD.earlySpeechMs
+        ) {
+            startAssistantUtterance();
+        }
+
+        if (
+            assistantLiveSpeechMs >= requiredMs
+            && !assistantLiveHasSpeech
+        ) {
+            assistantLiveHasSpeech = true;
+
+            if (
+                assistantBusy
+                || assistantSpeechActive
+                || assistantIsSpeaking()
+            ) {
+                interruptAssistantAnswer();
+                setAssistantStatus("Listening…");
+            }
+
+            startAssistantUtterance();
+        }
+    } else {
+        assistantLiveSilenceMs += ASSISTANT_VAD.frameMs;
+        assistantLiveSpeechMs = 0;
+
+        if (assistantLiveSilenceMs >= ASSISTANT_VAD.silenceMs) {
+            assistantLiveSilenceMs = 0;
+
+            if (assistantLiveHasSpeech) {
+                assistantLiveHasSpeech = false;
+                stopAssistantUtterance();
+            } else if (assistantLiveRecorder) {
+                cancelAssistantUtterance();
+            }
+        }
+    }
+}
+
+
+function cancelAssistantUtterance() {
+    if (!assistantLiveRecorder) return;
+
+    assistantLiveRecorder.assistantCancel = true;
+
+    if (assistantLiveRecorder.state === "recording") {
+        try {
+            assistantLiveRecorder.stop();
+        } catch {
+            /* ignore */
+        }
+    }
+}
+
+
+function startAssistantUtterance() {
+    if (assistantLiveRecorder?.state === "recording") return;
+    if (!assistantLiveStream) return;
+
+    const mimeType = getSupportedRecordingMimeType();
+    const options = mimeType ? { mimeType } : undefined;
+
+    let recorder = null;
+
+    try {
+        recorder = options
+            ? new MediaRecorder(assistantLiveStream, options)
+            : new MediaRecorder(assistantLiveStream);
+    } catch (error) {
+        console.error("Unable to start assistant recorder:", error);
+        return;
+    }
+
+    const chunks = [];
+
+    recorder.assistantCancel = false;
+
+    recorder.addEventListener("dataavailable", (event) => {
+        if (event.data?.size > 0) chunks.push(event.data);
+    });
+
+    recorder.addEventListener(
+        "stop",
+        () => finishAssistantUtterance(recorder, chunks),
+        { once: true }
+    );
+
+    assistantLiveRecorder = recorder;
+    assistantLiveChunks = chunks;
+
+    try {
+        recorder.start(100);
+    } catch (error) {
+        console.error("Unable to start assistant recorder:", error);
+
+        if (assistantLiveRecorder === recorder) {
+            assistantLiveRecorder = null;
+            assistantLiveChunks = [];
+        }
+    }
+}
+
+
+function stopAssistantUtterance() {
+    if (assistantLiveRecorder?.state === "recording") {
+        try {
+            assistantLiveRecorder.stop();
+        } catch {
+            /* ignore */
+        }
+    }
+}
+
+
+async function finishAssistantUtterance(recorder, chunks) {
+    const cancel = Boolean(recorder?.assistantCancel);
+    const mimeType = recorder?.mimeType || "audio/webm";
+    const blob = new Blob(chunks || [], { type: mimeType });
+
+    if (assistantLiveRecorder === recorder) {
+        assistantLiveRecorder = null;
+        assistantLiveChunks = [];
+    }
+
+    if (cancel || !blob.size) {
+        if (
+            assistantLive
+            && !assistantSpeechActive
+            && !assistantIsSpeaking()
+        ) {
+            setAssistantStatus("Listening…");
+        }
+        return;
+    }
+
+    if (assistantLiveProcessing) return;
+
+    assistantLiveProcessing = true;
+    setAssistantStatus("Transcribing…");
+
+    try {
+        const extension = getAudioExtension(mimeType);
+        const formData = new FormData();
+
+        formData.append("audio", blob, `question.${extension}`);
+
+        const response = await fetch("/api/assistant/transcribe", {
+            method: "POST",
+            body: formData,
+        });
+
+        let data = null;
+
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
+
+        if (!response.ok || !data || data.success !== true) {
+            assistantAppendError(
+                (data && data.error)
+                || "The question could not be transcribed."
+            );
+            setAssistantStatus(assistantLive ? "Listening…" : null);
+            return;
+        }
+
+        const text = String(data.text || "").trim();
+
+        if (!text) {
+            setAssistantStatus(assistantLive ? "Listening…" : null);
+            return;
+        }
+
+        askAssistant(text);
+    } catch (error) {
+        console.error("Assistant transcription failed:", error);
+
+        assistantAppendError(
+            "Unable to transcribe the question. Please try again."
+        );
+        setAssistantStatus(assistantLive ? "Listening…" : null);
+    } finally {
+        assistantLiveProcessing = false;
+    }
+}
+
+
+/* --------------------------------------------------------------------------
+   Spoken answers (sentence queue with TTS prefetch)
+   -------------------------------------------------------------------------- */
+
+let assistantTtsDisabled = false;
+
+
+function assistantIsSpeaking() {
+    if (assistantBrowserSpeaking) return true;
+    if (assistantAudio && !assistantAudio.paused) return true;
+    if (assistantAudioSources.size) return true;
+
+    if (
+        assistantAudioContext
+        && assistantNextStartTime > assistantAudioContext.currentTime + 0.02
+    ) {
+        return true;
+    }
+
+    return false;
+}
+
+
+function syncAssistantStopButton() {
+    if (!assistantStop) return;
+
+    assistantStop.hidden = !(
+        assistantBusy
+        || assistantSpeechActive
+        || assistantSpeechQueue.length
+        || assistantIsSpeaking()
+    );
+}
+
+
+function assistantAudioSupported() {
+    return Boolean(window.AudioContext || window.webkitAudioContext);
+}
+
+
+function ensureAssistantAudioContext() {
+    if (!assistantAudioSupported()) return null;
+
+    if (!assistantAudioContext) {
+        const AudioContextCtor =
+            window.AudioContext || window.webkitAudioContext;
+        assistantAudioContext = new AudioContextCtor();
+        assistantAudioGain = assistantAudioContext.createGain();
+        assistantAudioGain.gain.value = 1;
+        assistantAudioGain.connect(assistantAudioContext.destination);
+    }
+
+    if (assistantAudioContext.state === "suspended") {
+        assistantAudioContext.resume().catch(() => {});
+    }
+
+    return assistantAudioContext;
+}
+
+
+function stopAssistantWebAudio() {
+    const context = assistantAudioContext;
+    const sources = Array.from(assistantAudioSources);
+    assistantAudioSources.clear();
+    assistantNextStartTime = 0;
+
+    if (context && assistantAudioGain) {
+        try {
+            const now = context.currentTime;
+            assistantAudioGain.gain.cancelScheduledValues(now);
+            assistantAudioGain.gain.setValueAtTime(
+                assistantAudioGain.gain.value || 1,
+                now
+            );
+            assistantAudioGain.gain.linearRampToValueAtTime(0, now + 0.03);
+            window.setTimeout(() => {
+                try {
+                    assistantAudioGain.gain.cancelScheduledValues(
+                        context.currentTime
+                    );
+                    assistantAudioGain.gain.setValueAtTime(
+                        1,
+                        context.currentTime
+                    );
+                } catch {
+                    /* ignore */
+                }
+            }, 45);
+        } catch {
+            /* ignore */
+        }
+    }
+
+    sources.forEach((source) => {
+        try {
+            source.stop(context ? context.currentTime + 0.03 : 0);
+        } catch {
+            try {
+                source.stop();
+            } catch {
+                /* ignore */
+            }
+        }
+    });
+}
+
+
+function cleanupAssistantAudioElement() {
+    const audio = assistantAudio;
+    assistantAudio = null;
+
+    if (audio) {
+        try {
+            audio.pause();
+        } catch {
+            /* ignore */
+        }
+
+        try {
+            audio.dispatchEvent(new Event("ended"));
+        } catch {
+            /* ignore */
+        }
+    }
+
+    if (assistantAudioURL) {
+        URL.revokeObjectURL(assistantAudioURL);
+        assistantAudioURL = null;
+    }
+}
+
+
+function stopAssistantSpeech() {
+    assistantSpeechGeneration += 1;
+    assistantSpeechQueue = [];
+    assistantSpeechActive = false;
+    assistantSpeechStreamDone = true;
+    assistantBrowserSpeaking = false;
+    assistantTtsInFlight = 0;
+    assistantLiveTtsStartedAt = 0;
+
+    stopAssistantWebAudio();
+    cleanupAssistantAudioElement();
+
+    if (window.speechSynthesis) {
+        try {
+            speechSynthesis.cancel();
+        } catch {
+            /* ignore */
+        }
+    }
+
+    syncAssistantStopButton();
+}
+
+
+async function fetchAssistantTts(text) {
+    const response = await fetch("/api/assistant/tts", {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text }),
+    });
+
+    if (!response.ok) {
+        throw new Error("tts unavailable");
+    }
+
+    return response.blob();
+}
+
+
+function assistantSpeechText(text) {
+    return String(text || "")
+        .replace(
+            /\[\s*\d{1,3}:\d{2}(?:\s*[-–—,]\s*\d{1,3}:\d{2})*\s*\]/g,
+            ""
+        )
+        .replace(/[*_`#>~|\[\]]/g, "")
+        .replace(/\s+([.,!?;:])/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+
+function startAssistantTtsFetch(item) {
+    if (!item || item.promise || assistantTtsDisabled) return;
+    if (item.generation !== assistantSpeechGeneration) return;
+
+    assistantTtsInFlight += 1;
+    item.promise = fetchAssistantTts(item.text)
+        .catch(() => null)
+        .finally(() => {
+            assistantTtsInFlight = Math.max(0, assistantTtsInFlight - 1);
+            pumpAssistantTtsPrefetch();
+        });
+}
+
+
+function pumpAssistantTtsPrefetch() {
+    if (assistantTtsDisabled) return;
+
+    for (const item of assistantSpeechQueue) {
+        if (assistantTtsInFlight >= assistantTtsPrefetchLimit) break;
+        if (item.generation !== assistantSpeechGeneration) continue;
+        if (!item.promise) {
+            startAssistantTtsFetch(item);
+        }
+    }
+}
+
+
+function enqueueAssistantSpeech(text) {
+    const clean = assistantSpeechText(text);
+
+    if (!clean) return;
+
+    const item = {
+        text: clean,
+        generation: assistantSpeechGeneration,
+        promise: null,
+    };
+
+    assistantSpeechQueue.push(item);
+    pumpAssistantTtsPrefetch();
+    processAssistantSpeechQueue();
+}
+
+
+function assistantAudioDrained() {
+    if (assistantAudioSources.size) return false;
+    if (!assistantAudioContext) return true;
+
+    return assistantNextStartTime <= assistantAudioContext.currentTime + 0.02;
+}
+
+
+async function scheduleAssistantAudio(blob, generation) {
+    const context = ensureAssistantAudioContext();
+
+    if (!context || generation !== assistantSpeechGeneration) {
+        if (generation === assistantSpeechGeneration) {
+            await playAssistantAudioElement(blob, generation);
+        }
+        return;
+    }
+
+    let buffer = null;
+
+    try {
+        const data = await blob.arrayBuffer();
+        buffer = await context.decodeAudioData(data);
+    } catch {
+        buffer = null;
+    }
+
+    if (generation !== assistantSpeechGeneration) return;
+
+    if (!buffer) {
+        await playAssistantAudioElement(blob, generation);
+        return;
+    }
+
+    if (assistantAudioGain) {
+        try {
+            const now = context.currentTime;
+            assistantAudioGain.gain.cancelScheduledValues(now);
+            assistantAudioGain.gain.setValueAtTime(1, now);
+        } catch {
+            /* ignore */
+        }
+    }
+
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(assistantAudioGain);
+
+    const now = context.currentTime;
+    const startAt = Math.max(now + 0.03, assistantNextStartTime || 0);
+
+    if (
+        assistantNextStartTime
+        && startAt > assistantNextStartTime + 0.05
+    ) {
+        console.warn(
+            "Assistant audio underrun:",
+            (startAt - assistantNextStartTime).toFixed(2),
+            "s"
+        );
+    }
+
+    source.start(startAt);
+    assistantNextStartTime = startAt + buffer.duration;
+    assistantAudioSources.add(source);
+    assistantLiveTtsStartedAt = Date.now();
+    syncAssistantStopButton();
+
+    source.onended = () => {
+        assistantAudioSources.delete(source);
+        syncAssistantStopButton();
+        maybeFinishAssistantSpeech();
+    };
+}
+
+
+function playAssistantAudioElement(blob, generation) {
+    return new Promise((resolve) => {
+        if (generation !== assistantSpeechGeneration) {
+            resolve();
+            return;
+        }
+
+        cleanupAssistantAudioElement();
+        assistantAudioURL = URL.createObjectURL(blob);
+        assistantAudio = new Audio(assistantAudioURL);
+        assistantLiveTtsStartedAt = Date.now();
+        syncAssistantStopButton();
+
+        const finish = () => {
+            cleanupAssistantAudioElement();
+            resolve();
+        };
+
+        assistantAudio.addEventListener("ended", finish, { once: true });
+        assistantAudio.addEventListener("error", finish, { once: true });
+        assistantAudio.play().catch(finish);
+    });
+}
+
+
+function maybeFinishAssistantSpeech() {
+    if (assistantSpeechActive) return;
+    if (assistantSpeechQueue.length) return;
+    if (!assistantSpeechStreamDone) return;
+    if (assistantIsSpeaking()) return;
+
+    assistantLiveTtsStartedAt = 0;
+    syncAssistantStopButton();
+    setAssistantStatus(assistantLive ? "Listening…" : null);
+}
+
+
+async function processAssistantSpeechQueue() {
+    if (assistantSpeechActive) return;
+
+    if (!assistantSpeechQueue.length) {
+        maybeFinishAssistantSpeech();
+        return;
+    }
+
+    assistantSpeechActive = true;
+    syncAssistantStopButton();
+
+    const generation = assistantSpeechGeneration;
+
+    try {
+        while (generation === assistantSpeechGeneration) {
+            if (assistantSpeechQueue.length) {
+                const item = assistantSpeechQueue.shift();
+
+                if (item.generation !== generation) continue;
+
+                if (!item.promise && !assistantTtsDisabled) {
+                    startAssistantTtsFetch(item);
+                }
+
+                pumpAssistantTtsPrefetch();
+                setAssistantStatus("Speaking…");
+
+                let blob = null;
+
+                if (item.generation === generation && item.promise) {
+                    blob = await item.promise;
+                }
+
+                if (generation !== assistantSpeechGeneration) break;
+
+                if (blob) {
+                    await scheduleAssistantAudio(blob, generation);
+                } else {
+                    assistantTtsDisabled = true;
+                    await speakBrowserSentence(item.text, generation);
+                }
+
+                continue;
+            }
+
+            if (
+                assistantSpeechStreamDone
+                && assistantAudioDrained()
+                && !assistantIsSpeaking()
+            ) {
+                break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+    } finally {
+        if (generation === assistantSpeechGeneration) {
+            assistantSpeechActive = false;
+            syncAssistantStopButton();
+
+            if (assistantSpeechQueue.length || !assistantSpeechStreamDone) {
+                processAssistantSpeechQueue();
+            } else {
+                maybeFinishAssistantSpeech();
+            }
+        }
+    }
+}
+
+
+function speakBrowserSentence(text, generation) {
+    return new Promise((resolve) => {
+        if (
+            !window.speechSynthesis
+            || typeof SpeechSynthesisUtterance === "undefined"
+        ) {
+            resolve();
+            return;
+        }
+
+        try {
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = 1.02;
+
+            const finish = () => {
+                assistantBrowserSpeaking = false;
+                syncAssistantStopButton();
+                resolve();
+            };
+
+            utterance.onend = finish;
+            utterance.onerror = finish;
+
+            assistantBrowserSpeaking = true;
+            assistantLiveTtsStartedAt = Date.now();
+            syncAssistantStopButton();
+
+            speechSynthesis.speak(utterance);
+        } catch {
+            resolve();
+        }
+    });
+}
+
+
+/* --------------------------------------------------------------------------
+   Wiring
+   -------------------------------------------------------------------------- */
+
+diveAiToggle?.addEventListener("click", toggleAssistant);
+diveAiMic?.addEventListener("click", toggleAssistantLive);
+assistantMic?.addEventListener("click", toggleAssistantLive);
+assistantClose?.addEventListener("click", closeAssistant);
+assistantStop?.addEventListener("click", () => {
+    interruptAssistantAnswer();
+    setAssistantStatus(assistantLive ? "Listening…" : null);
+});
+
+assistantForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+
+    const question = assistantInput?.value || "";
+
+    if (!question.trim()) return;
+
+    ensureAssistantAudioContext();
+    askAssistant(question);
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && assistantOpen) {
+        closeAssistant();
+    }
+});
+
+resetButton?.addEventListener("click", resetAssistant);
+
+syncDivePlayback();
+syncAssistantAvailability();

@@ -194,4 +194,4 @@ The current Flask entry point binds to `0.0.0.0` and uses the development server
 
 ## License
 
-No standalone license file is currently included. Review the repository's licensing terms before reuse or redistribution.
+Copyright © 2026 Phinix-Morgan. All rights reserved. As stated in the previous README, this repository does not currently grant an open-source license. Public source visibility does not grant permission to use, copy, modify, distribute, sublicense or sell the software without explicit authorization from the copyright holder.
